@@ -2,7 +2,7 @@
 /**
  * Plugin Name: 不動産 訪問査定申込（本気査定）
  * Description: 売却を本気で検討している方向けの査定申込フォーム。お名前・電話番号まで受け取り、受付完了メールを自動返信＋担当者に通知します。査定額の自動表示は行わず、担当者が個別に査定してご連絡する形です。入力項目は1つずつ「必須／任意／非表示」を選べます。ショートコード [fudosan_honki] をページに貼るだけ。
- * Version: 1.15.1
+ * Version: 1.16.0
  * Author: (運営者)
  * License: GPLv2 or later
  * Text Domain: fudosan-honki
@@ -18,7 +18,7 @@
 
 if (!defined('ABSPATH')) exit; // 直接アクセス禁止
 
-define('FHS_VER', '1.15.1');
+define('FHS_VER', '1.16.0');
 define('FHS_OPT', 'fudosan_honki_options');
 
 /**
@@ -497,6 +497,103 @@ function fhs_sanitize_email_list($v) {
     return implode(', ', $out);
 }
 
+/**
+ * 秘密の値（APIトークン等）の保存。
+ * 画面には出さない方針なので、空欄で送られてきたら「消す」ではなく「今の値を保つ」。
+ * ※マスクした値（●●●●）を欄に入れてはいけない。そのまま保存されて本物が壊れる。
+ */
+function fhs_keep_secret($new, $key) {
+    $new = trim((string) $new);
+    if ($new === '') {
+        $o = get_option(FHS_OPT, array());
+        return isset($o[$key]) ? (string) $o[$key] : '';
+    }
+    return sanitize_text_field($new);
+}
+
+/** Chatwork通知が使える状態か（トークンとルームIDの両方がある） */
+function fhs_chatwork_ready() {
+    return (trim(fhs_opt('chatwork_token', '')) !== '' && trim(fhs_opt('chatwork_room', '')) !== '');
+}
+
+/**
+ * Chatworkへ1件投稿する。戻り値: array(成功したか, エラーの説明)
+ *
+ * ★ここで例外を投げない。通知が失敗しても、申し込みそのものは成立させる
+ *   （通知はあとから気づけるが、お客様の申し込みは二度と戻らない）。
+ */
+function fhs_chatwork_post($body) {
+    if (!fhs_chatwork_ready()) return array(false, 'APIトークンまたはルームIDが未設定です。');
+    $token = trim(fhs_opt('chatwork_token', ''));
+    $room  = trim(fhs_opt('chatwork_room', ''));
+
+    $res = wp_remote_post('https://api.chatwork.com/v2/rooms/' . rawurlencode($room) . '/messages', array(
+        'timeout' => 20,
+        'headers' => array(
+            'X-ChatWorkToken' => $token,
+            'Content-Type'    => 'application/x-www-form-urlencoded',
+        ),
+        // self_unread=1 … 自分の投稿も未読にする。見落としを防ぐ
+        'body' => array('body' => $body, 'self_unread' => '1'),
+    ));
+    if (is_wp_error($res)) return array(false, $res->get_error_message());
+
+    $code = (int) wp_remote_retrieve_response_code($res);
+    if ($code < 200 || $code >= 300) {
+        $msg = 'HTTP ' . $code;
+        if ($code === 401) $msg .= '（APIトークンが違います）';
+        if ($code === 403) $msg .= '（このトークンでは、そのルームに投稿できません）';
+        if ($code === 404) $msg .= '（ルームIDが見つかりません）';
+        return array(false, $msg);
+    }
+    return array(true, '');
+}
+
+/**
+ * 申し込み1件ぶんの通知本文。
+ * 社内の通知フォーマットに合わせる:
+ *   ・1行目に発信元のサイト名（どこからの通知か分かるように）
+ *   ・ラベルと値は同じ行、コロンは全角
+ *   ・URLはラベルとは別の行（Chatworkでリンクとして拾われるように）
+ */
+function fhs_chatwork_body($ctx) {
+    $sep  = str_repeat('-', 62);
+    $site = fhs_opt('site_name', '不動産査定');
+
+    $lines = array();
+    if (fhs_opt('chatwork_toall', '') === '1') {
+        $lines[] = '[toall]';
+        $lines[] = $sep;
+    }
+    $lines[] = '【' . $site . '】訪問査定のお申し込みが届きました';
+    if (!empty($ctx['name'])) $lines[] = 'お名前：' . $ctx['name'] . ' 様';
+    if (!empty($ctx['tel']))  $lines[] = '電話番号：' . $ctx['tel'];
+    $lines[] = 'メール：' . (isset($ctx['email']) ? $ctx['email'] : '');
+    $lines[] = '受付日時：' . current_time('Y-m-d H:i');
+    $lines[] = $sep;
+    $lines[] = '物件種別：' . (isset($ctx['ptype_label']) ? $ctx['ptype_label'] : '');
+    if (!empty($ctx['address'])) $lines[] = '物件住所：' . $ctx['address'];
+    if (!empty($ctx['survey']))  $lines[] = '査定方法：' . $ctx['survey'];
+    // 物件の詳細（「■ 専有面積 : 70」の形で入っている）を1項目1行で並べる
+    if (!empty($ctx['property_details'])) {
+        foreach (preg_split('/\R/', (string) $ctx['property_details']) as $ln) {
+            $ln = trim(str_replace('■ ', '', $ln));
+            if ($ln === '') continue;
+            $ln = str_replace(' : ', '：', $ln);
+            // 上で出した項目は繰り返さない
+            if (strpos($ln, '物件種別：') === 0 || strpos($ln, '物件住所：') === 0) continue;
+            $lines[] = $ln;
+        }
+    }
+    $lines[] = $sep;
+    $lines[] = '営業連絡：' . (!empty($ctx['marketing']) ? '希望あり' : '希望なし ※今回の対応以外の営業メールは送らないでください');
+    $lines[] = $sep;
+    $lines[] = '▼申込一覧はこちら';
+    $lines[] = admin_url('admin.php?page=fudosan-honki-leads');
+    $lines[] = $sep;
+    return implode("\n", $lines);
+}
+
 /** 保存済みの通知先を、wp_mail に渡せる配列にする */
 function fhs_notify_recipients($raw) {
     $list = array_filter(array_map('trim', explode(',', (string) $raw)), 'strlen');
@@ -515,6 +612,10 @@ function fhs_sanitize_options($in) {
         'operator_url'     => esc_url_raw($in['operator_url'] ?? ''),
         'from_email'       => sanitize_email($in['from_email'] ?? ''),
         'notify_email'     => fhs_sanitize_email_list($in['notify_email'] ?? ''),
+        // Chatwork通知。トークンは画面に出さないので、空欄で保存されたら今の値を保つ
+        'chatwork_token'   => fhs_keep_secret($in['chatwork_token'] ?? '', 'chatwork_token'),
+        'chatwork_room'    => preg_replace('/[^0-9]/', '', (string) ($in['chatwork_room'] ?? '')),
+        'chatwork_toall'   => !empty($in['chatwork_toall']) ? '1' : '',
         'privacy_url'      => esc_url_raw($in['privacy_url'] ?? ''),
         'terms_url'        => esc_url_raw($in['terms_url'] ?? ''),
         // チェックボックス（未送信＝OFF。'' ではなく明示的に '0' を入れて区別する）
@@ -926,6 +1027,33 @@ function fhs_test_mail_to($posted) {
     return $to;
 }
 
+add_action('admin_post_fhs_test_chatwork', 'fhs_test_chatwork');
+function fhs_test_chatwork() {
+    if (!current_user_can('manage_options')) wp_die('権限がありません');
+    check_admin_referer('fhs_test_chatwork');
+
+    $body = "[テスト投稿]\n" . fhs_chatwork_body(array(
+        'name'        => '山田 太郎',
+        'tel'         => '090-1234-5678',
+        'email'       => 'test@example.com',
+        'ptype_label' => '中古マンション',
+        'address'     => trim(str_replace('例：', '', fhs_address_placeholder())),
+        'survey'      => '訪問査定（実際に見てもらいたい）',
+        'property_details' => "■ マンション名 : テストマンション\n■ 専有面積（㎡） : 70\n■ 築年（西暦） : 2015",
+        'marketing'   => false,
+    ));
+
+    list($ok, $err) = fhs_chatwork_post($body);
+    if ($ok) {
+        delete_option('fhs_chatwork_last_error');
+    } else {
+        fhs_record_chatwork_error($err);
+    }
+    // エラー文はURLに載せない（トークンの断片が混ざることがある）。控えから読む
+    wp_safe_redirect(admin_url('admin.php?page=fudosan-honki&cwtest=' . ($ok ? '1' : '0')));
+    exit;
+}
+
 add_action('admin_post_fhs_test_mail', 'fhs_test_mail');
 function fhs_test_mail() {
     if (!current_user_can('manage_options')) wp_die('権限がありません');
@@ -1012,6 +1140,14 @@ function fhs_settings_page() {
     </style>
     <div class="wrap">
         <h1>訪問査定申込（本気査定） 設定</h1>
+        <?php if (isset($_GET['cwtest'])) {
+            $cw_ok = ($_GET['cwtest'] === '1');
+            echo '<div class="notice notice-' . ($cw_ok ? 'success' : 'error') . '"><p>' .
+                ($cw_ok
+                    ? 'Chatworkにテスト投稿を送りました。指定したチャットをご確認ください。'
+                    : 'Chatworkへの投稿に失敗しました：' . esc_html((string) get_option('fhs_chatwork_last_error'))) .
+                '</p></div>';
+        } ?>
         <?php if (isset($_GET['testmail'])) {
             $tm_ok = ($_GET['testmail'] === '1');
             $tm_to = (string) get_transient('fhs_testmail_to_' . get_current_user_id());
@@ -1081,6 +1217,43 @@ function fhs_settings_page() {
                         保存すると「a@example.com, b@example.com」の形に整えられ、<strong>形式の正しくないものは取り除かれます</strong>（保存後の欄でご確認ください）。<br>
                         空欄なら送信元メール（無ければ管理者アドレス）に通知します。<strong>本気度の高いお客様なので、通知は必ずONを推奨します。</strong>
                     </p></td></tr>
+                <tr><th>Chatwork通知</th><td>
+                    <?php $cw_set = (trim(fhs_opt('chatwork_token', '')) !== ''); ?>
+                    <p style="margin:0 0 6px">
+                        <label style="display:inline-block;width:9em">APIトークン</label>
+                        <input type="password" name="<?php echo FHS_OPT; ?>[chatwork_token]" value="" size="40" autocomplete="new-password"
+                               placeholder="<?php echo $cw_set ? '設定済み（変更するときだけ入力）' : '未設定'; ?>">
+                    </p>
+                    <p style="margin:0 0 6px">
+                        <label style="display:inline-block;width:9em">ルームID</label>
+                        <input type="text" name="<?php echo FHS_OPT; ?>[chatwork_room]" value="<?php echo esc_attr(fhs_opt('chatwork_room')); ?>" size="20" placeholder="例：441557145">
+                    </p>
+                    <p style="margin:0 0 8px">
+                        <label><input type="checkbox" name="<?php echo FHS_OPT; ?>[chatwork_toall]" value="1" <?php checked(fhs_opt('chatwork_toall', '') === '1'); ?>>
+                        ルーム全員に通知音を鳴らす（[toall]を付ける）</label>
+                    </p>
+                    <?php if ($cw_set && trim(fhs_opt('chatwork_room', '')) !== ''): ?>
+                    <button type="button" class="button" id="fhs-cwtest"
+                        data-url="<?php echo esc_url(admin_url('admin-post.php')); ?>"
+                        data-nonce="<?php echo esc_attr(wp_create_nonce('fhs_test_chatwork')); ?>">テスト投稿を送る</button>
+                    <?php endif; ?>
+                    <p class="description">
+                        申し込みが届いたら、メールに加えて<strong>Chatworkにも通知</strong>します。空欄なら通知しません。<br>
+                        <strong>APIトークンの取り方</strong>：Chatworkにログイン →
+                        右上のご自身の名前 → 「サービス連携」 → 左メニューの「API Token」 →
+                        パスワードを入れて「表示」 → 出てきた文字列をコピーして上の欄に貼り付け。<br>
+                        <strong>ルームIDの調べ方</strong>：通知したいチャットを開いたときのURL
+                        <code>https://www.chatwork.com/#!rid<strong>441557145</strong>-…</code> の
+                        <code>rid</code> の直後の数字です。<br>
+                        <span class="description">※トークンは画面に表示しません。変更するときだけ入力してください（空欄で保存すると今の設定のままになります）。</span>
+                    </p>
+                    <?php $cw_err = get_option('fhs_chatwork_last_error'); if ($cw_err): ?>
+                    <p class="description" style="color:#b32d2e">
+                        <strong>直近の通知に失敗しました：</strong><?php echo esc_html($cw_err); ?><br>
+                        APIトークンとルームIDをご確認のうえ、「テスト投稿を送る」でお試しください。
+                    </p>
+                    <?php endif; ?>
+                </td></tr>
                 <tr><th>フォーム冒頭の案内文</th><td>
                     <textarea name="<?php echo FHS_OPT; ?>[lead_text]" rows="3" style="width:100%;max-width:760px"><?php echo esc_textarea(fhs_opt('lead_text')); ?></textarea>
                     <p class="description">フォームの一番上に表示される案内文（任意）。例：「担当者が実際に物件を確認し、根拠のある価格をご提示します。まずはお気軽にお申し込みください。」</p></td></tr>
@@ -1683,6 +1856,22 @@ function fhs_settings_page() {
             sync();
         }
 
+        // Chatworkのテスト投稿
+        var cwBtn = document.getElementById('fhs-cwtest');
+        if (cwBtn) cwBtn.addEventListener('click', function(){
+            var f = document.createElement('form');
+            f.method = 'post';
+            f.action = cwBtn.getAttribute('data-url');
+            var vals = { action: 'fhs_test_chatwork', _wpnonce: cwBtn.getAttribute('data-nonce') };
+            Object.keys(vals).forEach(function(k){
+                var i = document.createElement('input');
+                i.type = 'hidden'; i.name = k; i.value = vals[k];
+                f.appendChild(i);
+            });
+            document.body.appendChild(f);
+            f.submit();
+        });
+
         // テストメール。宛先をURLに残さないよう、リンクではなくPOSTで送る
         // （設定フォームの中に form を置けないので、押した時に組み立てる）
         var testBtn = document.getElementById('fhs-testsend');
@@ -1721,6 +1910,16 @@ function fhs_settings_page() {
  * MySQLのエラー文には値が混ざることがある（例: Duplicate entry '…' for key）ため、
  * 全ページ読み込みで展開される autoload には載せず、長さも切り詰める。
  */
+/** 直近のChatwork通知の失敗を控える（設定画面に出す。全ページ読み込みには載せない） */
+function fhs_record_chatwork_error($msg) {
+    $msg = fhs_trim_len((string) $msg, 300) . ' @ ' . current_time('mysql');
+    if (get_option('fhs_chatwork_last_error') === false) {
+        add_option('fhs_chatwork_last_error', $msg, '', 'no');
+    } else {
+        update_option('fhs_chatwork_last_error', $msg, 'no');
+    }
+}
+
 function fhs_record_db_error($msg) {
     $msg = fhs_trim_len((string) $msg, 300) . ' @ ' . current_time('mysql');
     if (get_option('fhs_last_db_error') === false) {
@@ -2032,6 +2231,16 @@ function fhs_ajax() {
             foreach ($notify as $to) {
                 wp_mail($to, $subj, fhs_admin_notify_body($ctx), $headers);
             }
+        }
+    }
+
+    // Chatwork通知。★失敗しても受付は成立させる（通知の都合でお申し込みを失わない）
+    if (fhs_chatwork_ready()) {
+        list($cw_ok, $cw_err) = fhs_chatwork_post(fhs_chatwork_body($ctx));
+        if (!$cw_ok) {
+            fhs_record_chatwork_error($cw_err);   // 設定画面で気づけるように控える
+        } else {
+            delete_option('fhs_chatwork_last_error');
         }
     }
 
