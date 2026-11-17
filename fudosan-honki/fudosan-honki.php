@@ -2,7 +2,7 @@
 /**
  * Plugin Name: 不動産 訪問査定申込（本気査定）
  * Description: 売却を本気で検討している方向けの査定申込フォーム。お名前・電話番号まで受け取り、受付完了メールを自動返信＋担当者に通知します。査定額の自動表示は行わず、担当者が個別に査定してご連絡する形です。入力項目は1つずつ「必須／任意／非表示」を選べます。ショートコード [fudosan_honki] をページに貼るだけ。
- * Version: 1.16.0
+ * Version: 1.16.1
  * Author: (運営者)
  * License: GPLv2 or later
  * Text Domain: fudosan-honki
@@ -18,7 +18,7 @@
 
 if (!defined('ABSPATH')) exit; // 直接アクセス禁止
 
-define('FHS_VER', '1.16.0');
+define('FHS_VER', '1.16.1');
 define('FHS_OPT', 'fudosan_honki_options');
 
 /**
@@ -576,7 +576,7 @@ function fhs_chatwork_body($ctx) {
     if (!empty($ctx['survey']))  $lines[] = '査定方法：' . $ctx['survey'];
     // 物件の詳細（「■ 専有面積 : 70」の形で入っている）を1項目1行で並べる
     if (!empty($ctx['property_details'])) {
-        foreach (preg_split('/\R/', (string) $ctx['property_details']) as $ln) {
+        foreach (preg_split('/\r\n|\r|\n/', (string) $ctx['property_details']) as $ln) {
             $ln = trim(str_replace('■ ', '', $ln));
             if ($ln === '') continue;
             $ln = str_replace(' : ', '：', $ln);
@@ -830,7 +830,7 @@ function fhs_bot_errors() {
  */
 function fhs_spam_hit($values) {
     $block_link = fhs_flag('spam_block_link', true);
-    $words = array_values(array_filter(array_map('trim', preg_split('/\R/', (string) fhs_opt('spam_words', ''))), 'strlen'));
+    $words = array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', (string) fhs_opt('spam_words', ''))), 'strlen'));
 
     foreach ($values as $v) {
         $v = (string) $v;
@@ -953,9 +953,9 @@ function fhs_mail_body($ctx) {
     //   会社名と電話が2回出るため、署名タグを含む行はここで落とす。
     //   以前の初期文面には署名2行が入っており、それを保存済みの環境が多いので、
     //   「空のときだけ消す」ではなく常に消す。
-    $tmpl = preg_replace('/^.*\{operator_contact\}.*\R?/m', '', $tmpl);
-    $tmpl = preg_replace('/^.*\{operator_name\}.*\R?/m', '', $tmpl);
-    if (trim($repl['{customer_name}'])    === '') $tmpl = preg_replace('/^\h*\{customer_name\}\h*様\h*\R?/m', '', $tmpl);
+    $tmpl = preg_replace('/^.*\{operator_contact\}.*(?:\r\n|\r|\n)?/m', '', $tmpl);
+    $tmpl = preg_replace('/^.*\{operator_name\}.*(?:\r\n|\r|\n)?/m', '', $tmpl);
+    if (trim($repl['{customer_name}'])    === '') $tmpl = preg_replace('/^\h*\{customer_name\}\h*様\h*(?:\r\n|\r|\n)?/m', '', $tmpl);
     $body = strtr($tmpl, $repl);
     // 行ごと削除した箇所に空行が二重に残るため、3行以上の連続改行は2行に畳む
     $body = preg_replace("/(\R){3,}/", "\n\n", $body);
